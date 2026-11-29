@@ -397,7 +397,7 @@ function editModal(id){
   openModal(`<h3>${id?'Modifica utenza':'Nuova utenza'}</h3>
     <label class="f">Sito / Account</label><input class="in" id="e-acc" value="${esc(it.account)}" autocomplete="off">
     <label class="f">Username / Email</label><input class="in" id="e-user" value="${esc(it.username)}" autocomplete="off" autocapitalize="off" spellcheck="false">
-    <label class="f">Password</label><div class="pw"><input class="in" id="e-pass" type="password" value="${esc(it.password)}" autocomplete="new-password" autocapitalize="off" spellcheck="false"><button class="btn sm" data-act="eye">Mostra</button><button class="btn sm" data-act="gen">Genera</button></div>
+    <label class="f">Password</label><div class="pw"><input class="in" id="e-pass" type="password" value="${esc(it.password)}" autocomplete="new-password" autocapitalize="off" spellcheck="false"><button class="btn sm" data-act="eye">Mostra</button><button class="btn sm" data-act="gen">Genera</button><button class="btn sm" data-act="copyE">Copia</button></div>
     <label class="f">Accesso tramite</label><select class="in" id="e-via">${VIAS.map(v=>`<option value="${v}"${it.via===v?' selected':''}>${v||'Credenziali (user e password)'}</option>`).join('')}</select>
     <label class="f">Intestatario (se non tuo)</label><input class="in" id="e-own" value="${esc(it.owner)}" autocomplete="off">
     <label class="f">Note</label><textarea class="in" id="e-note">${esc(it.note)}</textarea>
@@ -633,6 +633,7 @@ document.addEventListener('click',e=>{
     case 'toggle':ui.shown.has(id)?ui.shown.delete(id):ui.shown.add(id);renderList();break;
     case 'copyU':if(it)copy(it.username,false);break;
     case 'copyP':if(it)copy(it.password,true);break;
+    case 'copyE':{const v=$('#e-pass').value;if(v)copy(v,true);break;}
     case 'via':ui.via=t.dataset.via;renderList();break;
     case 'eye':{const p=$('#e-pass');p.type=p.type==='password'?'text':'password';t.textContent=p.type==='password'?'Mostra':'Nascondi';break;}
     case 'gen':{const p=$('#e-pass');p.value=genPw();p.type='text';const b=p.parentNode.querySelector('[data-act="eye"]');if(b)b.textContent='Nascondi';break;}
