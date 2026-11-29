@@ -168,9 +168,9 @@ async function bioEnable(){
     const credId=new Uint8Array(c.rawId);
     const out=r.prf.results&&r.prf.results.first?new Uint8Array(r.prf.results.first):await bioGet(credId,salt);
     if(!vault.dekRaw)return;
-    lsSet(BIO_KEY,JSON.stringify(Object.assign({id:b64(credId),salt:b64(salt)},await aesEnc(await prfKey(out),vault.dekRaw))));
+    lsSet('pwd-bio-no',null);lsSet(BIO_KEY,JSON.stringify(Object.assign({id:b64(credId),salt:b64(salt)},await aesEnc(await prfKey(out),vault.dekRaw))));
     updBioBtn();toast('Sblocco con impronta attivato');
-  }catch(e){if(e&&e.noprf)bioUnsupported();else if(e&&e.name==='NotAllowedError')toast('Operazione annullata');else toast('Attivazione non riuscita');}
+  }catch(e){if(e&&e.noprf)bioUnsupported();else if(e&&e.name==='NotAllowedError')toast('Operazione annullata');else openModal(`<h3>Attivazione non riuscita</h3><p style="margin:6px 0">Dettaglio: ${esc((e&&e.name)||'')} ${esc((e&&e.message)||String(e))}</p><div class="acts"><button class="btn primary" data-act="close">Ok</button></div>`);}
 }
 let bioTried=false;
 async function bioUnlock(auto){
@@ -184,7 +184,7 @@ async function bioUnlock(auto){
     vault.dek=null;vault.dekRaw=null;
     if(e&&e.name==='NotAllowedError'){return;}
     if(e&&(e.baddek||e.name==='OperationError')){lsSet(BIO_KEY,null);render();const g=$('#gerr');if(g)g.textContent='Lo sblocco con impronta non è più valido: usa la password e riattivalo dal Menu.';return;}
-    if(err&&!auto)err.textContent='Impronta non disponibile, usa la password principale.';
+    if(err&&!auto)err.textContent='Impronta non disponibile ('+((e&&e.noprf)?'il telefono non restituisce la chiave':((e&&e.name)||'')+' '+((e&&e.message)||''))+'), usa la password principale.';
   }
 }
 
@@ -554,6 +554,10 @@ function exportCsv(){
 }
 
 /* ---------- azioni ---------- */
+function bioOffer(){
+  if(!bioAvail()||bioOn()||lsGet('pwd-bio-no'))return;
+  openModal(`<h3>Sbloccare con l'impronta?</h3><p style="margin:6px 0">Le prossime volte potrai aprire l'archivio con l'impronta invece della password principale.</p><div class="acts"><button class="btn" data-act="bionever">Non chiedere più</button><button class="btn" data-act="close">Non ora</button><button class="btn primary" data-act="biook">Attiva</button></div>`);
+}
 function opened(){
   if(!Array.isArray(vault.data.items))vault.data.items=[];
   st.status='ok';render();bumpIdle();
@@ -574,6 +578,7 @@ async function unlock(){
     }
     opened();
     if(migrate)await newRecovery();
+    else bioOffer();
   }catch(e){vault.dek=null;vault.dekRaw=null;err.classList.add('neg');err.textContent=e.badpw?'Password principale errata':e.message;b.disabled=false;i.select();}
 }
 async function doRecover(){
@@ -639,6 +644,8 @@ document.addEventListener('click',e=>{
     case 'chpw':chpwModal();break;
     case 'chpwok':doChpw();break;
     case 'bio':bioUnlock(false);break;
+    case 'biook':closeModal();bioEnable();break;
+    case 'bionever':lsSet('pwd-bio-no','1');closeModal();break;
     case 'biotoggle':{const m=$('#menu');if(m)m.open=false;if(bioOn()){lsSet(BIO_KEY,null);updBioBtn();toast('Sblocco con impronta disattivato');}else bioEnable();break;}
     case 'newrec':{const m=$('#menu');if(m)m.open=false;openModal(`<h3>Nuova chiave di recupero?</h3><p style="margin:6px 0">Ne verrà creata una nuova e quella attuale smetterà di funzionare.</p><div class="acts"><button class="btn" data-act="close">Annulla</button><button class="btn primary" data-act="newrecok">Crea</button></div>`);break;}
     case 'newrecok':closeModal();newRecovery();break;
