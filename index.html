@@ -80,6 +80,13 @@ details.menu .pop .btn{text-align:left}
 .chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
 .chip{border:1px solid var(--line);border-radius:20px;padding:3px 10px;font-size:12px;background:none;color:var(--soft);cursor:pointer}
 .chip.on{border-color:var(--gold);color:var(--gold)}
+details.dd{position:relative;display:inline-block}
+details.dd summary{list-style:none;cursor:pointer}
+details.dd summary::-webkit-details-marker{display:none}
+details.dd .pop{position:absolute;left:0;top:calc(100% + 6px);background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:6px;display:flex;flex-direction:column;gap:2px;min-width:180px;max-height:60vh;overflow:auto;z-index:20;box-shadow:0 8px 24px rgba(0,0,0,.4)}
+details.dd .pop button{background:none;border:0;text-align:left;padding:7px 10px;border-radius:7px;cursor:pointer;color:var(--ink);font-size:13px;white-space:nowrap}
+details.dd .pop button:hover{background:var(--card2)}
+details.dd .pop button.on{color:var(--gold)}
 </style>
 </head>
 <body>
@@ -190,7 +197,7 @@ async function bioUnlock(auto){
 
 /* ---------- stato ---------- */
 const vault={dek:null,dekRaw:null,slots:null,data:null,env:null};
-const ui={q:'',via:'',shown:new Set(),busy:false};
+const ui={q:'',via:'',owner:'',shown:new Set(),busy:false};
 const VIAS=['','Google','Apple','SPID','Altro'];
 const st={status:'checking',err:'',rev:null,last:null,pending:0,token:null,tokenExp:0};
 
@@ -290,8 +297,9 @@ function lockMem(){vault.dek=null;vault.dekRaw=null;vault.slots=null;vault.data=
 function lockNow(){if(st.status!=='ok')return;lockMem();bioTried=false;st.status='locked';render();}
 function bumpIdle(){clearTimeout(idleT);if(st.status==='ok')idleT=setTimeout(lockNow,IDLE_MS);}
 ['pointerdown','keydown','scroll','touchstart'].forEach(ev=>addEventListener(ev,bumpIdle,{passive:true}));
+addEventListener('pageshow',e=>{if(e.persisted){ui.shown.clear();if(st.status==='ok'&&$('#list'))renderList();}});
 document.addEventListener('visibilitychange',()=>{
-  if(document.hidden){hiddenAt=Date.now();}
+  if(document.hidden){hiddenAt=Date.now();ui.shown.clear();if(st.status==='ok'&&$('#list'))renderList();}
   else if(hiddenAt&&Date.now()-hiddenAt>HIDDEN_MS&&st.pending===0){lockNow();}
 });
 
@@ -327,6 +335,7 @@ function filtered(){
   const q=norm(ui.q).trim();
   return vault.data.items.filter(it=>{
     if(ui.via==='__none'){if(it.via)return false;}else if(ui.via&&it.via!==ui.via)return false;
+    if(ui.owner&&norm(it.owner).trim()!==norm(ui.owner).trim())return false;
     if(!q)return true;
     return norm(it.account+' '+it.username+' '+it.owner+' '+it.note).includes(q);
   }).sort((a,b)=>a.account.localeCompare(b.account,'it',{sensitivity:'base'}));
@@ -338,7 +347,7 @@ function itemHtml(it){
   const user=it.username?`<div class="fld"><span class="k">User</span><span class="v">${esc(it.username)}</span><button class="ib" data-act="copyU" data-id="${it.id}">Copia</button></div>`:'';
   const pass=it.password?`<div class="fld"><span class="k">Pwd</span><span class="v${shown?' wrapv':''}">${shown?esc(it.password):'••••••••••'}</span><button class="ib" data-act="toggle" data-id="${it.id}">${shown?'Nascondi':'Mostra'}</button><button class="ib" data-act="copyP" data-id="${it.id}">Copia</button></div>`:'';
   const note=it.note?`<div class="note">${esc(it.note)}</div>`:'';
-  return `<div class="item"><div class="h"><div class="acc">${esc(it.account)}${viaB}${ownB}</div><div class="row" style="gap:2px;flex-wrap:nowrap"><button class="ib" data-act="edit" data-id="${it.id}">Modifica</button><button class="ib d" data-act="del" data-id="${it.id}">Elimina</button></div></div>${user}${pass}${note}</div>`;
+  return `<div class="item"><div class="h"><div class="acc">${esc(it.account)}${viaB}${ownB}</div><div class="row" style="gap:2px;flex-wrap:nowrap"><button class="ib" data-act="edit" data-id="${it.id}">Modifica</button></div></div>${user}${pass}${note}</div>`;
 }
 function barText(){
   if(st.pending>0)return 'Salvataggio su Dropbox…';
@@ -373,7 +382,10 @@ function renderMain(){
 function renderList(){
   const counts={};vault.data.items.forEach(i=>{const k=i.via||'__none';counts[k]=(counts[k]||0)+1;});
   const chips=[['','Tutte'],['__none','Credenziali'],...VIAS.slice(1).map(v=>[v,v])].filter(([k])=>k===''||counts[k]);
-  $('#chips').innerHTML=chips.length>2?chips.map(([k,l])=>`<button class="chip${ui.via===k?' on':''}" data-act="via" data-via="${esc(k)}">${esc(l)}</button>`).join(''):'';
+  const owners=[...new Map(vault.data.items.filter(i=>i.owner&&i.owner.trim()).map(i=>[norm(i.owner).trim(),i.owner.trim()])).values()].sort((a,b)=>a.localeCompare(b,'it',{sensitivity:'base'}));
+  if(ui.owner&&!owners.some(o=>norm(o)===norm(ui.owner)))ui.owner='';
+  const ownDd=owners.length?`<details class="dd" id="own-dd"><summary class="chip${ui.owner?' on':''}">${esc(ui.owner||'Intestatari')} ▾</summary><div class="pop"><button class="${ui.owner?'':'on'}" data-act="own" data-own="">Tutti gli intestatari</button>${owners.map(o=>`<button class="${norm(o)===norm(ui.owner)?'on':''}" data-act="own" data-own="${esc(o)}">${esc(o)}</button>`).join('')}</div></details>`:'';
+  $('#chips').innerHTML=(chips.length>2||owners.length)?chips.map(([k,l])=>`<button class="chip${(k===''?!ui.via&&!ui.owner:ui.via===k)?' on':''}" data-act="via" data-via="${esc(k)}">${esc(l)}</button>`).join('')+ownDd:'';
   const rows=filtered();
   $('#count').textContent=rows.length===vault.data.items.length?rows.length+' utenze':rows.length+' di '+vault.data.items.length;
   $('#list').innerHTML=rows.length?rows.map(itemHtml).join(''):`<div class="empty">${vault.data.items.length?'Nessun risultato':'Archivio vuoto. Aggiungi un\'utenza con + oppure importa il tuo Excel dal Menu.'}</div>`;
@@ -402,7 +414,7 @@ function editModal(id){
     <label class="f">Intestatario (se non tuo)</label><input class="in" id="e-own" value="${esc(it.owner)}" autocomplete="off">
     <label class="f">Note</label><textarea class="in" id="e-note">${esc(it.note)}</textarea>
     <div class="status neg" id="e-err" style="margin-top:8px"></div>
-    <div class="acts"><button class="btn" data-act="close">Annulla</button><button class="btn primary" data-act="save" data-id="${id||''}">Salva</button></div>`);
+    <div class="acts">${id?`<button class="btn danger" data-act="del" data-id="${id}" style="margin-right:auto">Elimina</button>`:''}<button class="btn" data-act="close">Annulla</button><button class="btn primary" data-act="save" data-id="${id||''}">Salva</button></div>`);
   if(!id)setTimeout(()=>{const x=$('#e-acc');if(x)x.focus();},50);
 }
 function saveEdit(id){
@@ -560,7 +572,7 @@ function bioOffer(){
 }
 function opened(){
   if(!Array.isArray(vault.data.items))vault.data.items=[];
-  st.status='ok';render();bumpIdle();
+  ui.shown.clear();st.status='ok';render();bumpIdle();
 }
 async function unlock(){
   const i=$('#mp'),err=$('#gerr'),b=$('#unlock-b');if(!i||!i.value)return;
@@ -613,6 +625,7 @@ document.addEventListener('keydown',e=>{
 });
 document.addEventListener('click',e=>{
   const menu=$('#menu');if(menu&&menu.open&&!menu.contains(e.target))menu.open=false;
+  const dd=$('#own-dd');if(dd&&dd.open&&!dd.contains(e.target))dd.open=false;
   const t=e.target.closest('[data-act]');if(!t)return;
   const act=t.dataset.act,id=t.dataset.id;
   if(act==='ovclose'){if(e.target===t)closeModal();return;}
@@ -634,7 +647,8 @@ document.addEventListener('click',e=>{
     case 'copyU':if(it)copy(it.username,false);break;
     case 'copyP':if(it)copy(it.password,true);break;
     case 'copyE':{const v=$('#e-pass').value;if(v)copy(v,true);break;}
-    case 'via':ui.via=t.dataset.via;renderList();break;
+    case 'via':ui.via=t.dataset.via;if(!ui.via)ui.owner='';renderList();break;
+    case 'own':ui.owner=t.dataset.own;renderList();break;
     case 'eye':{const p=$('#e-pass');p.type=p.type==='password'?'text':'password';t.textContent=p.type==='password'?'Mostra':'Nascondi';break;}
     case 'gen':{const p=$('#e-pass');p.value=genPw();p.type='text';const b=p.parentNode.querySelector('[data-act="eye"]');if(b)b.textContent='Nascondi';break;}
     case 'import':{const m=$('#menu');if(m)m.open=false;$('#imp-file').click();break;}
