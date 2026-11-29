@@ -89,7 +89,7 @@ details.menu .pop .btn{text-align:left}
 <input type="file" id="imp-file" accept=".xlsx,.xls,.csv" style="display:none">
 <script>
 'use strict';
-if('serviceWorker' in navigator)addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}));
+if('serviceWorker' in navigator)addEventListener('load',()=>navigator.serviceWorker.register('sw.js',{updateViaCache:'none'}).catch(()=>{}));
 
 /* ---------- utilità ---------- */
 const $=s=>document.querySelector(s);
