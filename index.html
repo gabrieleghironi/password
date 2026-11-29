@@ -107,27 +107,89 @@ let toastT;
 function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('on');clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove('on'),1800);}
 const norm=s=>String(s||'').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'');
 
-/* ---------- cifratura (AES-GCM 256, chiave da PBKDF2-SHA256) ---------- */
-const KDF_ITER=600000;
+/* ---------- cifratura (AES-GCM 256; chiave dati casuale protetta da password, chiave di recupero e impronta) ---------- */
+const KDF_ITER=600000,REC_ITER=100000;
 async function deriveKey(pw,salt,iter){
   const base=await crypto.subtle.importKey('raw',te.encode(pw),'PBKDF2',false,['deriveKey']);
   return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:iter,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
 }
+async function aesEnc(key,bytes){const iv=crypto.getRandomValues(new Uint8Array(12));const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,bytes);return {iv:b64(iv),wk:b64(ct)};}
+async function aesDec(key,o){return new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(o.iv)},key,unb64(o.wk)));}
+async function setDek(raw){vault.dekRaw=raw;vault.dek=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt','decrypt']);}
+async function makeSlot(secret,iter){
+  const salt=crypto.getRandomValues(new Uint8Array(16));
+  const k=await deriveKey(secret,salt,iter);
+  return Object.assign({kdf:{name:'PBKDF2',hash:'SHA-256',iter,salt:b64(salt)}},await aesEnc(k,vault.dekRaw));
+}
+async function openSlot(slot,secret){const k=await deriveKey(secret,unb64(slot.kdf.salt),slot.kdf.iter);try{return await aesDec(k,slot);}catch(e){return null;}}
+async function openData(env){
+  let pt;try{pt=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(env.iv)},vault.dek,unb64(env.ct));}
+  catch(e){throw Object.assign(new Error('archivio non decifrabile'),{baddek:true});}
+  return JSON.parse(td.decode(pt));
+}
 async function encryptVault(data){
   const iv=crypto.getRandomValues(new Uint8Array(12));
-  const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv},vault.key,te.encode(JSON.stringify(data)));
-  return JSON.stringify({format:'gestore-password',v:1,kdf:{name:'PBKDF2',hash:'SHA-256',iter:vault.iter,salt:b64(vault.salt)},cipher:'AES-GCM',iv:b64(iv),ct:b64(ct)});
+  const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv},vault.dek,te.encode(JSON.stringify(data)));
+  return JSON.stringify({format:'gestore-password',v:2,slots:vault.slots,cipher:'AES-GCM',iv:b64(iv),ct:b64(ct)});
 }
-async function decryptEnvelope(env,pw){
-  const salt=unb64(env.kdf.salt),iter=env.kdf.iter;
-  const key=await deriveKey(pw,salt,iter);
+async function decryptV1(env,pw){
+  const key=await deriveKey(pw,unb64(env.kdf.salt),env.kdf.iter);
   let pt;try{pt=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(env.iv)},key,unb64(env.ct));}
   catch(e){throw Object.assign(new Error('Password principale errata'),{badpw:true});}
-  return {key,salt,iter,data:JSON.parse(td.decode(pt))};
+  return {key,data:JSON.parse(td.decode(pt))};
+}
+const REC_ABC='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function genRecovery(){const b=crypto.getRandomValues(new Uint8Array(32));return Array.from(b,x=>REC_ABC[x&31]).join('');}
+const normRec=s=>String(s||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
+const fmtRec=s=>s.match(/.{1,4}/g).join('-');
+
+/* ---------- sblocco con impronta (WebAuthn PRF) ---------- */
+const BIO_KEY='pwd-bio';
+const bioAvail=()=>!!(window.PublicKeyCredential&&navigator.credentials&&window.isSecureContext);
+const bioOn=()=>!!lsGet(BIO_KEY);
+async function prfKey(out){
+  const base=await crypto.subtle.importKey('raw',out,'HKDF',false,['deriveKey']);
+  return crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-256',salt:new Uint8Array(32),info:te.encode('gestore-password-bio')},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+}
+async function bioGet(credId,salt){
+  const a=await navigator.credentials.get({publicKey:{challenge:crypto.getRandomValues(new Uint8Array(32)),rpId:location.hostname,allowCredentials:[{type:'public-key',id:credId}],userVerification:'required',timeout:60000,extensions:{prf:{eval:{first:salt}}}}});
+  const r=a.getClientExtensionResults()||{};const o=r.prf&&r.prf.results&&r.prf.results.first;
+  if(!o)throw Object.assign(new Error('noprf'),{noprf:true});
+  return new Uint8Array(o);
+}
+function bioUnsupported(){openModal(`<h3>Impronta non disponibile</h3><p style="margin:6px 0">Questo telefono o browser non permette di usare l'impronta per questa app. Serve Chrome aggiornato su Android con il blocco schermo attivo e il Gestore password di Google abilitato. Continua a usare la password principale.</p><div class="acts"><button class="btn primary" data-act="close">Ok</button></div>`);}
+async function bioEnable(){
+  if(!bioAvail()){bioUnsupported();return;}
+  try{
+    const salt=crypto.getRandomValues(new Uint8Array(32));
+    const c=await navigator.credentials.create({publicKey:{rp:{name:'Gestore Password',id:location.hostname},user:{id:crypto.getRandomValues(new Uint8Array(16)),name:'Gestore Password',displayName:'Gestore Password'},challenge:crypto.getRandomValues(new Uint8Array(32)),pubKeyCredParams:[{type:'public-key',alg:-7},{type:'public-key',alg:-257}],authenticatorSelection:{authenticatorAttachment:'platform',residentKey:'required',userVerification:'required'},timeout:60000,extensions:{prf:{eval:{first:salt}}}}});
+    const r=c.getClientExtensionResults()||{};
+    if(!r.prf||r.prf.enabled===false){bioUnsupported();return;}
+    const credId=new Uint8Array(c.rawId);
+    const out=r.prf.results&&r.prf.results.first?new Uint8Array(r.prf.results.first):await bioGet(credId,salt);
+    if(!vault.dekRaw)return;
+    lsSet(BIO_KEY,JSON.stringify(Object.assign({id:b64(credId),salt:b64(salt)},await aesEnc(await prfKey(out),vault.dekRaw))));
+    updBioBtn();toast('Sblocco con impronta attivato');
+  }catch(e){if(e&&e.noprf)bioUnsupported();else if(e&&e.name==='NotAllowedError')toast('Operazione annullata');else toast('Attivazione non riuscita');}
+}
+let bioTried=false;
+async function bioUnlock(auto){
+  const s=JSON.parse(lsGet(BIO_KEY)||'null');if(!s||!vault.env||vault.env.v!==2||st.status!=='locked')return;
+  const err=$('#gerr');
+  try{
+    const out=await bioGet(unb64(s.id),unb64(s.salt));
+    await setDek(await aesDec(await prfKey(out),s));
+    vault.slots=vault.env.slots;vault.data=await openData(vault.env);opened();
+  }catch(e){
+    vault.dek=null;vault.dekRaw=null;
+    if(e&&e.name==='NotAllowedError'){return;}
+    if(e&&(e.baddek||e.name==='OperationError')){lsSet(BIO_KEY,null);render();const g=$('#gerr');if(g)g.textContent='Lo sblocco con impronta non è più valido: usa la password e riattivalo dal Menu.';return;}
+    if(err&&!auto)err.textContent='Impronta non disponibile, usa la password principale.';
+  }
 }
 
 /* ---------- stato ---------- */
-const vault={key:null,salt:null,iter:KDF_ITER,data:null,env:null};
+const vault={dek:null,dekRaw:null,slots:null,data:null,env:null};
 const ui={q:'',via:'',shown:new Set(),busy:false};
 const VIAS=['','Google','Apple','SPID','Altro'];
 const st={status:'checking',err:'',rev:null,last:null,pending:0,token:null,tokenExp:0};
@@ -176,7 +238,7 @@ async function readData(){
 }
 let writing=Promise.resolve();
 function persist(){
-  if(!vault.key)return Promise.resolve();
+  if(!vault.dek)return Promise.resolve();
   vault.data.updatedAt=new Date().toISOString();
   const snapshot=JSON.parse(JSON.stringify(vault.data));
   st.pending++;updBar();
@@ -204,8 +266,8 @@ async function loadData(){
   const d=await readData();
   if(!d){st.rev=null;st.status='missing';render();return;}
   let env;try{env=JSON.parse(d.txt);}catch(e){throw new Error(DATA_NAME+' non è leggibile');}
-  if(!env||env.format!=='gestore-password'||!env.kdf||!env.ct)throw new Error(DATA_NAME+' non è un archivio valido');
-  vault.env=env;st.rev=d.rev;st.status='locked';render();
+  if(!env||env.format!=='gestore-password'||!env.ct||!(env.v===2?env.slots&&env.slots.pw:env.kdf))throw new Error(DATA_NAME+' non è un archivio valido');
+  vault.env=env;st.rev=d.rev;bioTried=false;st.status='locked';render();
 }
 async function boot(){
   const p=new URLSearchParams(location.search);
@@ -224,8 +286,8 @@ async function boot(){
 /* ---------- blocco automatico ---------- */
 const IDLE_MS=5*60*1000,HIDDEN_MS=60*1000;
 let idleT,hiddenAt=0;
-function lockMem(){vault.key=null;vault.data=null;ui.shown.clear();closeModal();}
-function lockNow(){if(st.status!=='ok')return;lockMem();st.status='locked';render();}
+function lockMem(){vault.dek=null;vault.dekRaw=null;vault.slots=null;vault.data=null;ui.shown.clear();closeModal();}
+function lockNow(){if(st.status!=='ok')return;lockMem();bioTried=false;st.status='locked';render();}
 function bumpIdle(){clearTimeout(idleT);if(st.status==='ok')idleT=setTimeout(lockNow,IDLE_MS);}
 ['pointerdown','keydown','scroll','touchstart'].forEach(ev=>addEventListener(ev,bumpIdle,{passive:true}));
 document.addEventListener('visibilitychange',()=>{
@@ -243,12 +305,18 @@ function render(){
     case 'checking':app.innerHTML=gate('','Apertura dei dati in corso…');return;
     case 'none':app.innerHTML=gate('','Accedi con Dropbox per aprire l\'archivio delle password. L\'accesso resta attivo su questo dispositivo.','<button class="btn primary" data-act="login">Accedi con Dropbox</button>');return;
     case 'missing':
-      app.innerHTML=gate('Crea l\'archivio',`<p style="margin:0 0 10px">Su Dropbox non c'è ancora <span class="status">${DATA_NAME}</span>. Scegli una password principale: servirà ogni volta per aprire l'app e cifra tutto il contenuto.</p><p class="neg" style="margin:0 0 6px;font-size:13px">Se la dimentichi, i dati non sono recuperabili.</p><label class="f">Password principale (almeno 10 caratteri)</label><input class="in" type="password" id="mp1" autocomplete="new-password"><label class="f">Ripeti</label><input class="in" type="password" id="mp2" autocomplete="new-password"><div class="status neg" id="gerr" style="margin-top:8px"></div>`,'<button class="btn primary" data-act="create">Crea archivio</button><button class="btn" data-act="logout">Esci da Dropbox</button>');
+      app.innerHTML=gate('Crea l\'archivio',`<p style="margin:0 0 10px">Su Dropbox non c'è ancora <span class="status">${DATA_NAME}</span>. Scegli una password principale: servirà ogni volta per aprire l'app e cifra tutto il contenuto.</p><p class="status" style="margin:0 0 6px;font-size:13px">Subito dopo riceverai una chiave di recupero: serve se dimentichi la password.</p><label class="f">Password principale (almeno 10 caratteri)</label><input class="in" type="password" id="mp1" autocomplete="new-password"><label class="f">Ripeti</label><input class="in" type="password" id="mp2" autocomplete="new-password"><div class="status neg" id="gerr" style="margin-top:8px"></div>`,'<button class="btn primary" data-act="create">Crea archivio</button><button class="btn" data-act="logout">Esci da Dropbox</button>');
       return;
     case 'setup':app.innerHTML=gate('','Creazione dell\'archivio cifrato…');return;
-    case 'locked':
-      app.innerHTML=gate('',`<label class="f" style="margin-top:0">Password principale</label><form id="unlock-f" onsubmit="return false"><input class="in" type="password" id="mp" autocomplete="current-password" autofocus></form><div class="status neg" id="gerr" style="margin-top:8px"></div>`,'<button class="btn primary" data-act="unlock" id="unlock-b">Sblocca</button><button class="btn" data-act="reload">Ricarica da Dropbox</button>');
-      setTimeout(()=>{const i=$('#mp');if(i)i.focus();},50);
+    case 'locked':{
+      const bio=bioOn()&&vault.env&&vault.env.v===2;
+      app.innerHTML=gate('',`<label class="f" style="margin-top:0">Password principale</label><form id="unlock-f" onsubmit="return false"><input class="in" type="password" id="mp" autocomplete="current-password"></form><div class="status neg" id="gerr" style="margin-top:8px"></div>`,(bio?'<button class="btn primary" data-act="bio">Sblocca con impronta</button><button class="btn" data-act="unlock" id="unlock-b">Sblocca</button>':'<button class="btn primary" data-act="unlock" id="unlock-b">Sblocca</button>')+'<button class="btn" data-act="recover">Password dimenticata?</button><button class="btn" data-act="reload">Ricarica da Dropbox</button>');
+      if(bio){if(!bioTried){bioTried=true;setTimeout(()=>bioUnlock(true),300);}}
+      else setTimeout(()=>{const i=$('#mp');if(i)i.focus();},50);
+      return;}
+    case 'recover':
+      app.innerHTML=gate('Recupero con chiave',`<p style="margin:0 0 10px">Inserisci la chiave di recupero (quella salvata o ricevuta per mail). Dopo potrai scegliere una nuova password principale.</p><input class="in" id="rk" autocomplete="off" autocapitalize="characters" spellcheck="false" style="font-family:'IBM Plex Mono',monospace"><div class="status neg" id="gerr" style="margin-top:8px"></div>`,'<button class="btn primary" data-act="recok" id="rec-b">Recupera</button><button class="btn" data-act="recback">Indietro</button>');
+      setTimeout(()=>{const i=$('#rk');if(i)i.focus();},50);
       return;
     case 'conflict':app.innerHTML=gate('Modifica da un altro dispositivo',DATA_NAME+' è stato modificato altrove. Per non sovrascriverlo l\'app si è fermata: ricarica i dati. L\'ultima modifica fatta qui non è stata salvata.','<button class="btn primary" data-act="reload">Ricarica i dati</button>');return;
     case 'error':app.innerHTML=gate('',`<span class="neg">Errore: ${esc(st.err)}</span>`,'<button class="btn primary" data-act="reload">Riprova</button><button class="btn" data-act="logout">Esci da Dropbox</button>');return;
@@ -276,6 +344,7 @@ function barText(){
   if(st.pending>0)return 'Salvataggio su Dropbox…';
   return st.last?'Salvato su Dropbox alle '+st.last.toLocaleTimeString('it-IT',{hour:'2-digit',minute:'2-digit'}):'Dati cifrati su Dropbox';
 }
+function updBioBtn(){const b=$('#bio-b');if(b)b.textContent=(bioOn()?'Disattiva':'Attiva')+' sblocco con impronta';}
 function updBar(){const el=$('#bar');if(el)el.textContent=barText();}
 function renderMain(){
   const app=$('#app');
@@ -287,6 +356,8 @@ function renderMain(){
           <button class="btn" data-act="import">Importa da Excel / CSV</button>
           <button class="btn" data-act="exportCsv">Esporta CSV (in chiaro)</button>
           <button class="btn" data-act="chpw">Cambia password principale</button>
+          ${bioAvail()?`<button class="btn" data-act="biotoggle" id="bio-b">${bioOn()?'Disattiva':'Attiva'} sblocco con impronta</button>`:''}
+          <button class="btn" data-act="newrec">Nuova chiave di recupero</button>
           <button class="btn" data-act="reload">Ricarica da Dropbox</button>
           <button class="btn" data-act="logout">Esci da Dropbox</button>
         </div></details></div></div>
@@ -309,7 +380,7 @@ function renderList(){
 }
 
 /* ---------- modali ---------- */
-function openModal(html){$('#modal').innerHTML=`<div class="ov" data-act="ovclose"><div class="modal">${html}</div></div>`;const m=$('#modal');const menu=$('#menu');if(menu)menu.open=false;return m;}
+function openModal(html,lk){$('#modal').innerHTML=`<div class="ov${lk?' lk':''}"${lk?'':' data-act="ovclose"'}><div class="modal">${html}</div></div>`;const m=$('#modal');const menu=$('#menu');if(menu)menu.open=false;return m;}
 function closeModal(){const m=$('#modal');if(m)m.innerHTML='';}
 function genPw(n=20){
   const sets=['ABCDEFGHJKLMNPQRSTUVWXYZ','abcdefghijkmnopqrstuvwxyz','23456789','!#$%&*+-=?@_'];
@@ -359,9 +430,41 @@ async function doChpw(){
   if(n1.length<10){err.textContent='Almeno 10 caratteri';return;}
   if(n1!==n2){err.textContent='Le due password non coincidono';return;}
   err.textContent='Verifica…';
-  try{await decryptEnvelope(vault.env,o);}catch(e){err.textContent='Password attuale errata';return;}
-  vault.salt=crypto.getRandomValues(new Uint8Array(16));vault.iter=KDF_ITER;vault.key=await deriveKey(n1,vault.salt,vault.iter);
+  if(!(await openSlot(vault.slots.pw,o))){err.textContent='Password attuale errata';return;}
+  vault.slots.pw=await makeSlot(n1,KDF_ITER);
   closeModal();await persist();toast('Password principale cambiata');
+}
+function recModal(code){
+  const f=fmtRec(code);
+  const body=`Chiave di recupero del Gestore Password:\n\n${f}\n\nServe solo se dimentichi la password principale: nella schermata di sblocco scegli "Password dimenticata?" e inseriscila.\nApp: ${DBX_REDIRECT}\n\nNon inoltrare questa mail.`;
+  const mail='mailto:?subject='+encodeURIComponent('Chiave di recupero Gestore Password')+'&body='+encodeURIComponent(body);
+  openModal(`<h3>Chiave di recupero</h3>
+    <p style="margin:6px 0">Se dimentichi la password principale, questa chiave è l'unico modo per riaprire l'archivio. Inviala alla tua mail o scrivila su carta. Non verrà più mostrata.</p>
+    <div style="font-family:'IBM Plex Mono',monospace;font-size:17px;letter-spacing:.5px;word-break:break-all;padding:12px;border:1px solid currentColor;border-radius:10px;margin:10px 0;user-select:all">${f}</div>
+    <p class="status" style="margin:0">Chi ha accesso sia alla tua mail sia al tuo Dropbox può aprire l'archivio con questa chiave.</p>
+    <div class="acts"><a class="btn" href="${mail}">Invia per mail</a><button class="btn" data-act="copyRec" data-code="${f}">Copia</button><button class="btn primary" data-act="close">Ho salvato la chiave</button></div>`,true);
+}
+async function newRecovery(){
+  const code=genRecovery();
+  vault.slots.rec=await makeSlot(code,REC_ITER);
+  await persist();
+  if(st.status==='ok')recModal(code);
+}
+function newPwModal(){
+  openModal(`<h3>Nuova password principale</h3>
+    <p style="margin:6px 0">Archivio aperto con la chiave di recupero. Scegli la nuova password principale.</p>
+    <label class="f">Nuova password (almeno 10 caratteri)</label><input class="in" type="password" id="c-n1" autocomplete="new-password">
+    <label class="f">Ripeti nuova password</label><input class="in" type="password" id="c-n2" autocomplete="new-password">
+    <div class="status neg" id="c-err" style="margin-top:8px"></div>
+    <div class="acts"><button class="btn primary" data-act="newpwok">Salva</button></div>`,true);
+}
+async function doNewPw(){
+  const n1=$('#c-n1').value,n2=$('#c-n2').value,err=$('#c-err');
+  if(n1.length<10){err.textContent='Almeno 10 caratteri';return;}
+  if(n1!==n2){err.textContent='Le due password non coincidono';return;}
+  err.textContent='Salvataggio…';
+  vault.slots.pw=await makeSlot(n1,KDF_ITER);
+  closeModal();await persist();toast('Nuova password principale salvata');
 }
 
 /* ---------- copia negli appunti ---------- */
@@ -451,30 +554,57 @@ function exportCsv(){
 }
 
 /* ---------- azioni ---------- */
+function opened(){
+  if(!Array.isArray(vault.data.items))vault.data.items=[];
+  st.status='ok';render();bumpIdle();
+}
 async function unlock(){
   const i=$('#mp'),err=$('#gerr'),b=$('#unlock-b');if(!i||!i.value)return;
-  b.disabled=true;err.textContent='';err.classList.remove('neg');err.textContent='Verifica…';
+  b.disabled=true;err.classList.remove('neg');err.textContent='Verifica…';
   try{
-    const r=await decryptEnvelope(vault.env,i.value);
-    Object.assign(vault,{key:r.key,salt:r.salt,iter:r.iter,data:r.data});
-    if(!Array.isArray(vault.data.items))vault.data.items=[];
-    st.status='ok';render();bumpIdle();
-  }catch(e){err.classList.add('neg');err.textContent=e.badpw?'Password principale errata':e.message;b.disabled=false;i.select();}
+    const env=vault.env;let migrate=false;
+    if(env.v===2){
+      const raw=await openSlot(env.slots.pw,i.value);
+      if(!raw)throw Object.assign(new Error('Password principale errata'),{badpw:true});
+      await setDek(raw);vault.slots=env.slots;vault.data=await openData(env);
+    }else{
+      const r=await decryptV1(env,i.value);
+      vault.data=r.data;await setDek(crypto.getRandomValues(new Uint8Array(32)));
+      vault.slots={pw:Object.assign({kdf:env.kdf},await aesEnc(r.key,vault.dekRaw))};migrate=true;
+    }
+    opened();
+    if(migrate)await newRecovery();
+  }catch(e){vault.dek=null;vault.dekRaw=null;err.classList.add('neg');err.textContent=e.badpw?'Password principale errata':e.message;b.disabled=false;i.select();}
+}
+async function doRecover(){
+  const i=$('#rk'),err=$('#gerr'),b=$('#rec-b');const code=normRec(i.value);
+  const rec=vault.env&&vault.env.slots&&vault.env.slots.rec;
+  if(!rec){err.textContent='Per questo archivio non è ancora stata creata una chiave di recupero.';return;}
+  if(code.length!==32){err.textContent='La chiave è di 32 caratteri (i trattini non contano).';return;}
+  b.disabled=true;err.textContent='Verifica…';
+  const raw=await openSlot(rec,code);
+  if(!raw){err.textContent='Chiave di recupero errata';b.disabled=false;return;}
+  try{await setDek(raw);vault.slots=vault.env.slots;vault.data=await openData(vault.env);}
+  catch(e){vault.dek=null;vault.dekRaw=null;err.textContent=e.message;b.disabled=false;return;}
+  opened();newPwModal();
 }
 async function createVault(){
   const p1=$('#mp1').value,p2=$('#mp2').value,err=$('#gerr');
   if(p1.length<10){err.textContent='Almeno 10 caratteri';return;}
   if(p1!==p2){err.textContent='Le due password non coincidono';return;}
   st.status='setup';render();
-  vault.salt=crypto.getRandomValues(new Uint8Array(16));vault.iter=KDF_ITER;vault.key=await deriveKey(p1,vault.salt,vault.iter);
+  await setDek(crypto.getRandomValues(new Uint8Array(32)));
+  const code=genRecovery();
+  vault.slots={pw:await makeSlot(p1,KDF_ITER),rec:await makeSlot(code,REC_ITER)};
   vault.data={v:1,items:[],createdAt:new Date().toISOString()};
   st.rev=null;await persist();
-  if(st.status==='setup'){st.status='ok';render();bumpIdle();}
+  if(st.status==='setup'){st.status='ok';render();bumpIdle();recModal(code);}
 }
 document.addEventListener('keydown',e=>{
   if(e.key==='Enter'&&st.status==='locked'&&e.target.id==='mp'){e.preventDefault();unlock();}
   if(e.key==='Enter'&&st.status==='missing'&&e.target.id==='mp2'){e.preventDefault();createVault();}
-  if(e.key==='Escape')closeModal();
+  if(e.key==='Enter'&&st.status==='recover'&&e.target.id==='rk'){e.preventDefault();doRecover();}
+  if(e.key==='Escape'&&!$('#modal .ov.lk'))closeModal();
 });
 document.addEventListener('click',e=>{
   const menu=$('#menu');if(menu&&menu.open&&!menu.contains(e.target))menu.open=false;
@@ -484,7 +614,7 @@ document.addEventListener('click',e=>{
   const it=id?vault.data&&vault.data.items.find(x=>x.id===id):null;
   switch(act){
     case 'login':dbxLoginStart();break;
-    case 'logout':lsSet(TOK_KEY,null);st.token=null;lockMem();vault.env=null;st.status='none';render();break;
+    case 'logout':lsSet(TOK_KEY,null);lsSet(BIO_KEY,null);st.token=null;lockMem();vault.env=null;st.status='none';render();break;
     case 'reload':lockMem();loadData().catch(fail);break;
     case 'unlock':unlock();break;
     case 'create':createVault();break;
@@ -508,6 +638,15 @@ document.addEventListener('click',e=>{
     case 'exportOk':closeModal();exportCsv();break;
     case 'chpw':chpwModal();break;
     case 'chpwok':doChpw();break;
+    case 'bio':bioUnlock(false);break;
+    case 'biotoggle':{const m=$('#menu');if(m)m.open=false;if(bioOn()){lsSet(BIO_KEY,null);updBioBtn();toast('Sblocco con impronta disattivato');}else bioEnable();break;}
+    case 'newrec':{const m=$('#menu');if(m)m.open=false;openModal(`<h3>Nuova chiave di recupero?</h3><p style="margin:6px 0">Ne verrà creata una nuova e quella attuale smetterà di funzionare.</p><div class="acts"><button class="btn" data-act="close">Annulla</button><button class="btn primary" data-act="newrecok">Crea</button></div>`);break;}
+    case 'newrecok':closeModal();newRecovery();break;
+    case 'copyRec':copy(t.dataset.code,false);break;
+    case 'recover':st.status='recover';render();break;
+    case 'recback':st.status='locked';render();break;
+    case 'recok':doRecover();break;
+    case 'newpwok':doNewPw();break;
   }
 });
 if(typeof window.__TEST__==='undefined')boot();
